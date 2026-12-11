@@ -1,18 +1,15 @@
-import { execFile } from "node:child_process";
+import { executeSQL, usePromise } from "@raycast/utils";
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
 
-const run = promisify(execFile);
 const home = homedir();
 const uuidPattern = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
 export const uuid = new RegExp(`^${uuidPattern}$`, "i");
 const claudeSessionFile = new RegExp(`^(local_${uuidPattern})\\.json$`, "i");
-const claudeMetadata = join(
+export const claudeMetadata = join(
   home,
   "Library",
   "Application Support",
@@ -20,7 +17,19 @@ const claudeMetadata = join(
   "claude-code-sessions",
 );
 
-function sessionKey(provider: string, id: string) {
+export const antigravityFolders = [
+  "antigravity",
+  "antigravity-cli",
+  "antigravity-ide",
+];
+export const conversationRefreshInterval = 10_000;
+export const openCodeDatabase = join(
+  process.env.XDG_DATA_HOME || join(home, ".local", "share"),
+  "opencode",
+  "opencode.db",
+);
+
+export function sessionKey(provider: string, id: string) {
   return createHash("sha256")
     .update(JSON.stringify([provider, id]))
     .digest("hex");
@@ -120,25 +129,14 @@ async function codexTitles() {
 }
 
 async function antigravityTitles(folder: string) {
-  const path = pathToFileURL(
-    join(home, ".gemini", folder, "conversation_summaries.db"),
-  );
-  path.searchParams.set("immutable", "1");
   try {
-    const { stdout } = await run(
-      "/usr/bin/sqlite3",
-      [
-        "-readonly",
-        "-json",
-        path.href,
-        "SELECT conversation_id, title FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 1000",
-      ],
-      { timeout: 2_000 },
-    );
-    const entries = JSON.parse(stdout || "[]") as {
+    const entries = await executeSQL<{
       conversation_id: string;
       title: unknown;
-    }[];
+    }>(
+      join(home, ".gemini", folder, "conversation_summaries.db"),
+      "SELECT conversation_id, title FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 1000",
+    );
     return entries.flatMap(({ conversation_id, title }) => {
       const value = titleText(title);
       return value && uuid.test(conversation_id)
@@ -151,26 +149,14 @@ async function antigravityTitles(folder: string) {
 }
 
 async function openCodeTitles() {
-  const database = join(
-    process.env.XDG_DATA_HOME || join(home, ".local", "share"),
-    "opencode",
-    "opencode.db",
-  );
   try {
-    const { stdout } = await run(
-      "/usr/bin/sqlite3",
-      [
-        "-readonly",
-        "-json",
-        database,
-        "SELECT id, title FROM session ORDER BY time_updated DESC LIMIT 1000",
-      ],
-      { timeout: 2_000 },
-    );
-    const entries = JSON.parse(stdout || "[]") as {
+    const entries = await executeSQL<{
       id: string;
       title: unknown;
-    }[];
+    }>(
+      openCodeDatabase,
+      "SELECT id, title FROM session ORDER BY time_updated DESC LIMIT 1000",
+    );
     return entries.flatMap(({ id, title }) => {
       const value = titleText(title);
       return value && /^(?:ses|session)_[a-z0-9_-]{1,120}$/i.test(id)
@@ -182,35 +168,27 @@ async function openCodeTitles() {
   }
 }
 
+const emptyTitles = new Map<string, string>();
+
+async function readSessionTitles() {
+  const catalogs = await Promise.allSettled([
+    claudeTitles(),
+    codexTitles(),
+    ...antigravityFolders.map(antigravityTitles),
+    openCodeTitles(),
+  ]);
+  return new Map(
+    catalogs.flatMap((catalog) =>
+      catalog.status === "fulfilled" ? [...catalog.value] : [],
+    ),
+  );
+}
+
 export function useSessionTitles() {
-  const [titles, setTitles] = useState(new Map<string, string>());
+  const { data, revalidate } = usePromise(readSessionTitles);
   useEffect(() => {
-    let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function refresh() {
-      const catalogs = await Promise.allSettled([
-        claudeTitles(),
-        codexTitles(),
-        antigravityTitles("antigravity"),
-        antigravityTitles("antigravity-cli"),
-        antigravityTitles("antigravity-ide"),
-        openCodeTitles(),
-      ]);
-      if (!active) return;
-      setTitles(
-        new Map(
-          catalogs.flatMap((catalog) =>
-            catalog.status === "fulfilled" ? [...catalog.value] : [],
-          ),
-        ),
-      );
-      timer = setTimeout(refresh, 30_000);
-    }
-    void refresh();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, []);
-  return titles;
+    const timer = setInterval(() => void revalidate(), 30_000);
+    return () => clearInterval(timer);
+  }, [revalidate]);
+  return data ?? emptyTitles;
 }
